@@ -10,8 +10,8 @@ data class ModelOption(val model: String?, val shows: String, val selected: Bool
 
 /** How the model sheet and the connect flow list a provider's models. Pure, so the choice rules are testable. */
 object ModelMenu {
-    /** "자동" applies where a provider has a model the app knows to follow; an OpenAI-compatible server has none. */
-    fun autoSupported(mode: AuthMode): Boolean = mode != AuthMode.COMPATIBLE
+    /** Auto model selection is always supported for Gemini. */
+    fun autoSupported(@Suppress("UNUSED_PARAMETER") mode: AuthMode): Boolean = true
 
     /**
      * The models of [mode] in the order they are offered: the automatic one first, then the app's presets the

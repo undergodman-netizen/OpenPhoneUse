@@ -38,9 +38,6 @@ import com.phoneuse.app.ModelMenu
 import com.phoneuse.app.ModelOption
 import com.phoneuse.app.ModelProviders
 import com.phoneuse.app.SettingsStore
-import com.phoneuse.auth.PlanAuth
-import com.phoneuse.auth.PlanTokenClient
-import com.phoneuse.auth.SettingsPlanStore
 import com.phoneuse.i18n.tr
 import com.phoneuse.ui.chat.modelDisplayName
 import com.phoneuse.ui.theme.PuIcons
@@ -79,31 +76,13 @@ internal object ModelCatalogs {
      * [com.phoneuse.model.ModelException] or an IOException when the provider refuses or can't be reached.
      */
     suspend fun load(settings: SettingsStore, http: OkHttpClient, mode: AuthMode, force: Boolean = false): List<String> {
-        val baseUrl = if (mode == AuthMode.COMPATIBLE) settings.compatibleBaseUrl.first() else ""
-        cache[mode]?.takeIf { !force && it.baseUrl == baseUrl && System.currentTimeMillis() - it.at < FRESH_MS }?.let { return it.listed }
-        val key = when (mode) {
-            AuthMode.CHATGPT -> planToken(settings, http) ?: return emptyList()
-            AuthMode.COMPATIBLE -> settings.compatibleCredentials().second
-            else -> settings.providerKey(mode).first()
-        }
-        if (if (mode == AuthMode.COMPATIBLE) baseUrl.isBlank() else key.isBlank()) return emptyList()
-        val listed = ModelProviders.listModels(mode, key, http, baseUrl).filter { it.isNotBlank() }.distinct()
-        settings.rememberListedModels(mode, listed, baseUrl)
-        put(mode, listed, baseUrl)
+        cache[mode]?.takeIf { !force && System.currentTimeMillis() - it.at < FRESH_MS }?.let { return it.listed }
+        val key = settings.providerKey(mode).first()
+        if (key.isBlank()) return emptyList()
+        val listed = ModelProviders.listModels(mode, key, http, "").filter { it.isNotBlank() }.distinct()
+        settings.rememberListedModels(mode, listed, "")
+        put(mode, listed, "")
         return listed
-    }
-
-    /** The plan sign-in's access token, refreshed when due; null when signed out. */
-    private suspend fun planToken(settings: SettingsStore, http: OkHttpClient): String? {
-        val store = SettingsPlanStore(settings)
-        val plan = store.load() ?: return null
-        return try {
-            PlanAuth(store, PlanTokenClient(http)).headers().getValue("Authorization").removePrefix("Bearer ")
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            plan.accessToken
-        }
     }
 }
 
@@ -125,12 +104,11 @@ internal suspend fun menuOptions(settings: SettingsStore, mode: AuthMode, listed
     return ModelMenu.options(mode, listed, automatic, pin, inUse)
 }
 
-/** The line a failed model list shows: the provider refused the saved key or sign-in, the network, or neither. */
+/** The line a failed model list shows: the provider refused the saved key, the network, or neither. */
 internal fun catalogError(e: Exception, mode: AuthMode? = null): String {
     val who = mode?.let(::providerName)
     return when {
         e is com.phoneuse.model.ModelException && ModelProviders.keyRejected(e) -> when {
-            mode == AuthMode.CHATGPT -> tr("ChatGPT didn't accept the sign-in. Sign in again in Settings › AI models.", "ChatGPT에서 로그인을 받지 않았어요. 설정 › AI 모델에서 다시 로그인해 주세요.")
             who != null -> tr("$who rejected the saved key. Change it in Settings › AI models.", "${who}에서 저장된 키를 거절했어요. 설정 › AI 모델에서 키를 바꿔 주세요.")
             else -> tr("The provider rejected the saved key. Change it in Settings › AI models.", "제공자가 저장된 키를 거절했어요. 설정 › AI 모델에서 키를 바꿔 주세요.")
         }

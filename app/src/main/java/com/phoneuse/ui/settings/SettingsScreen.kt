@@ -67,42 +67,22 @@ import okhttp3.OkHttpClient
 
 /** Who the app talks to the model as. */
 data class AccountInfo(
-    val mode: AuthMode = AuthMode.CHATGPT,
+    val mode: AuthMode = AuthMode.GEMINI,
     val chatGptSignedIn: Boolean = false,
     val email: String? = null,
     val hasApiKey: Boolean = false,
-    /** The sign-in was granted the ChatGPT plan's scope; without it it is only an identity. */
     val planEnabled: Boolean = false,
-    /** [AuthMode.COMPATIBLE]'s saved server; empty when none. */
     val compatibleBaseUrl: String = "",
-    /** A model is chosen (or the server's one listed model is used); a compatible server has no default. */
     val hasModel: Boolean = true,
 ) {
-    /** A task can be sent: signed in with plan use allowed, or a key or server is set, with a model. */
+    /** A task can be sent once a Gemini API key is saved. */
     val ready: Boolean
-        get() = when (mode) {
-            AuthMode.CHATGPT -> chatGptSignedIn && planEnabled
-            AuthMode.COMPATIBLE -> compatibleBaseUrl.isNotBlank() && hasModel
-            else -> hasApiKey
-        }
+        get() = hasApiKey
 
     /** The drawer's line under 설정. */
     val summary: String
-        get() = when (mode) {
-            AuthMode.CHATGPT -> when {
-                !chatGptSignedIn -> tr("Sign-in needed", "로그인이 필요해요")
-                !planEnabled -> tr("Allow plan use to run tasks", "작업에 쓰려면 요금제 사용을 허용해 주세요")
-                else -> tr("Signed in to ChatGPT", "ChatGPT 로그인됨") + (email?.let { " · $it" } ?: "")
-            }
-            AuthMode.API_KEY -> if (hasApiKey) tr("Using API key", "API 키 사용 중") else tr("Enter an API key", "API 키를 넣어 주세요")
-            AuthMode.CLAUDE, AuthMode.GROK, AuthMode.GEMINI -> ModelProviders.label(mode) + " · " +
-                if (hasApiKey) tr("Using API key", "API 키 사용 중") else tr("Enter an API key", "API 키를 넣어 주세요")
-            AuthMode.COMPATIBLE -> ModelProviders.label(mode) + " · " + when {
-                compatibleBaseUrl.isBlank() -> tr("Enter the server address", "서버 주소를 넣어 주세요")
-                !hasModel -> tr("Choose a model", "모델을 골라 주세요")
-                else -> com.phoneuse.app.CompatibleEndpoints.displayHost(compatibleBaseUrl)
-            }
-        }
+        get() = ModelProviders.label(mode) + " · " +
+            if (hasApiKey) tr("Using API key", "API 키 사용 중") else tr("Enter an API key", "API 키를 넣어 주세요")
 }
 
 val THEME_OPTIONS get() = listOf(ThemeMode.SYSTEM to tr("Follow system", "시스템 따라"), ThemeMode.LIGHT to tr("Light", "라이트"), ThemeMode.DARK to tr("Dark", "다크"))

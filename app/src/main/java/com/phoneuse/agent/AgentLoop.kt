@@ -33,7 +33,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.put
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.net.URI
 import java.net.URISyntaxException
@@ -168,6 +170,8 @@ class AgentLoop(
     enablePlans: Boolean = false,
     private val lookupModel: ModelClient? = null,
     private val prefetchLaunch: Boolean = true,
+    /** Optional 3-tier hybrid router (Tier 0 local fast-path + Tier 1 Gemini Decisions API). */
+    private val hybridRouter: com.phoneuse.router.HybridRouter? = null,
 ) {
     private val helper = helperModel?.let { Helper(it, executor) }
 
@@ -357,6 +361,57 @@ class AgentLoop(
                 images.isEmpty() && message.length in 1..800 && note.isNullOrBlank()
         }?.let { LookupPlanner(it, message, navigation) }
         var planner: LookupPlanner? = null
+        val tier1Recent = ArrayList<String>()
+        var tier1Allow = hybridRouter != null && !attached && images.isEmpty()
+        var tier1Failed = false
+        if (hybridRouter != null && history.isEmpty() && !observeFirst && !attached && images.isEmpty() && !steering.pending()) {
+            when (val initRoute = hybridRouter.routeInitial(message)) {
+                is com.phoneuse.router.InitialRoute.OpenUri -> {
+                    emit(AgentEvent.DeviceUse)
+                    deviceUsed = true
+                    emit(AgentEvent.Acting("[T0] ${initRoute.label}"))
+                    val argsJson = kotlinx.serialization.json.buildJsonObject { put("uri", initRoute.uri) }.toString()
+                    val call = InputItem.FunctionCall("t0_uri", "open_uri", argsJson)
+                    val res = executor.execute(call, null)
+                    res.screen?.let {
+                        current = it
+                        worked = true
+                        tier1Recent += "open_uri ${initRoute.uri}"
+                        addOutput(InputItem.UserText("[T0] ${initRoute.label}\n${res.output}"), it)
+                        res.screenshot?.let { bytes -> addImage(input, bytes) }
+                        if (!res.output.startsWith("ERROR") && !res.output.startsWith("CANCELLED")) {
+                            // Direct search deep-link succeeded in 0 API calls! Finish cleanly when no further action requested.
+                            if (steering.closeIfEmpty()) {
+                                emit(AgentEvent.Finished(tr("Opened ${initRoute.label}.", "${initRoute.label}을 열었어요."), stayInApp = true))
+                                return
+                            }
+                        }
+                    } ?: run {
+                        tier1Allow = false
+                    }
+                }
+                is com.phoneuse.router.InitialRoute.OpenApp -> {
+                    emit(AgentEvent.DeviceUse)
+                    deviceUsed = true
+                    emit(AgentEvent.Acting("[T0] Open ${initRoute.appName}"))
+                    val argsJson = kotlinx.serialization.json.buildJsonObject {
+                        put("package", initRoute.appPackage)
+                        put("name", initRoute.appName)
+                    }.toString()
+                    val call = InputItem.FunctionCall("t0_open", "open_app", argsJson)
+                    val res = executor.execute(call, null)
+                    res.screen?.let {
+                        current = it
+                        worked = true
+                        tier1Recent += "open_app ${initRoute.appPackage}"
+                        addOutput(InputItem.UserText("[T0] Opened ${initRoute.appName}\n${res.output}"), it)
+                        res.screenshot?.let { bytes -> addImage(input, bytes) }
+                    }
+                }
+                else -> Unit
+            }
+        }
+
         var step = 0
         // The screen of the last step may still change (see Speculation); the next model call watches it.
         var watch: ScreenWatch? = null
@@ -367,11 +422,49 @@ class AgentLoop(
                 transfers.instructionChanged()
                 planner = null
                 plans?.discardCorrection()
+                tier1Allow = false
             }
             if (step >= maxSteps) throw Fail(tr("Step limit exceeded", "단계 한도 초과"))
             step++
             emit(AgentEvent.Thinking)
             trimToBudget()
+
+            // Tier 1: Gemini Decisions API (~150 ms, 0 output tokens) before escalating to Tier 2 Flash-Lite.
+            val screenNow = current
+            if (tier1Allow && !tier1Failed && hybridRouter != null && screenNow != null && !screenNow.captureBlocked && !steering.pending()) {
+                val t1CallId = "t1_$step"
+                when (val decision = hybridRouter.decideStep(message, screenNow, executor.screenVersion, tier1Recent, t1CallId)) {
+                    is com.phoneuse.router.RouterStep.Done -> {
+                        if (steering.closeIfEmpty()) {
+                            emit(AgentEvent.Finished(decision.summary, stayInApp = worked))
+                            return
+                        }
+                    }
+                    is com.phoneuse.router.RouterStep.ExecuteCall -> {
+                        if (!deviceUsed) {
+                            emit(AgentEvent.DeviceUse)
+                            deviceUsed = true
+                        }
+                        worked = true
+                        emit(AgentEvent.Acting("[T1] ${decision.description}"))
+                        val res = executor.execute(decision.call, screenNow)
+                        tier1Recent += decision.description
+                        input += decision.call
+                        addOutput(InputItem.FunctionOutput(t1CallId, annotate(res.output, step, decision.description, res.screen, screenNow)), res.screen)
+                        res.screen?.let { current = it }
+                        res.screenshot?.let { addImage(input, it) }
+                        if (res.output.startsWith("CANCELLED") || res.output.startsWith("ERROR")) {
+                            tier1Failed = true
+                        } else {
+                            continue
+                        }
+                    }
+                    is com.phoneuse.router.RouterStep.Escalate -> {
+                        // Fall through cleanly to Tier 2 (gemini-3.5-flash-lite).
+                        tier1Failed = true
+                    }
+                }
+            }
 
             plans?.clearLaunch()
             val started = System.nanoTime()

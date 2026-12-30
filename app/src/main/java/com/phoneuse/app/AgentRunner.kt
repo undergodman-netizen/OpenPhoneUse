@@ -46,7 +46,6 @@ import com.phoneuse.phone.AndroidMessaging
 import com.phoneuse.phone.AndroidPhone
 import com.phoneuse.phone.RunTrigger
 import com.phoneuse.model.ModelOptions
-import com.phoneuse.model.OpenAiResponsesClient
 import com.phoneuse.service.PhoneUseAccessibilityService
 import com.phoneuse.ui.MainActivity
 import kotlinx.coroutines.CancellationException
@@ -144,7 +143,6 @@ class AgentRunner(
         SupervisorJob() + Dispatchers.Default +
             CoroutineExceptionHandler { _, e -> Log.e(TAG, "uncaught runner error", e) },
     )
-    private val socketStandby = com.phoneuse.model.SocketStandby(scope)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val runSlot = RunSlot()
     val running: StateFlow<Boolean> = runSlot.running
@@ -515,8 +513,21 @@ class AgentRunner(
                     true
                 },
             )
-            val plansOn = backend is ModelBackend.OpenAi && options.fast && source == Source.APP && !suggested
-            if (plansOn) (model as? com.phoneuse.model.OpenAiResponsesClient)?.standby = socketStandby
+            val decisionsOn = settings.decisionsEnabled.first()
+            val decisionsModel = settings.decisionsModel.first()
+            val geminiKey = (backend as? ModelBackend.Chat)?.apiKey.orEmpty()
+            val hybridRouter = com.phoneuse.router.HybridRouter(
+                decisionsClient = if (decisionsOn && geminiKey.isNotBlank()) {
+                    com.phoneuse.model.GeminiDecisionsClient(
+                        rawApiKey = geminiKey,
+                        modelId = decisionsModel,
+                        endpointUrl = ModelProviders.DECISIONS_URL,
+                        baseHttp = http,
+                    )
+                } else {
+                    null
+                },
+            )
             val loop = AgentLoop(
                 model,
                 ToolExecutor(
@@ -567,11 +578,9 @@ class AgentRunner(
                     null
                 },
                 routes = routes.takeIf { policy.appTips },
-                enablePlans = plansOn,
-                lookupModel = if (plansOn && options.effort != "high" && !historyTainted && history.isEmpty() &&
-                    attachments.isEmpty() && !hasMcpTools(connectorTools)) backend.client(
-                    options.copy(effort = "low", useSocket = true, webSearch = false, verbosity = null), http,
-                ).also { (it as? com.phoneuse.model.OpenAiResponsesClient)?.standby = socketStandby } else null,
+                enablePlans = false,
+                lookupModel = null,
+                hybridRouter = hybridRouter,
             )
             steering = updates
             loop.run(history, message.text, observeFirst = source == Source.ASSIST, images = message.images, attached = attachments.isNotEmpty(), note = memoryNote).collect { event ->
@@ -854,10 +863,8 @@ class AgentRunner(
         }
     }
 
-    /** A run on the plan went through, so the limit isn't in the way: automatic requests may go again ([PlanPause]). */
-    private suspend fun liftPlanPause() {
-        guarded("plan pause") { if (settings.authMode.first() == AuthMode.CHATGPT) settings.setPlanPausedUntil(0) }
-    }
+    /** No ChatGPT plan pause in Gemini-only mode. */
+    private suspend fun liftPlanPause() = Unit
 
     /** Results cards without their own sources show the reply's citations. */
     private fun withSources(cards: List<CardSpec>, cited: List<SourceLink>): List<CardSpec> {
@@ -865,24 +872,12 @@ class AgentRunner(
         return cards.map { if (it is ResultsCard && it.sources.isEmpty()) it.copy(sources = cited) else it }
     }
 
-    /**
-     * The one ChatGPT sign-in of the process: runs and suggestions all refresh through it, so a rotated refresh token is never spent twice.
-     */
-    private val planAuth by lazy {
-        com.phoneuse.auth.PlanAuth(com.phoneuse.auth.SettingsPlanStore(settings), com.phoneuse.auth.PlanTokenClient(http), usageLimitHit = {
-            settings.setPlanPausedUntil(PlanPause.until(System.currentTimeMillis()))
-        })
-    }
+    /** The configured Gemini backend, or null when no API key is saved. */
+    internal suspend fun resolveBackend(): ModelBackend? = settings.chosenBackend(null)
 
-    /** The provider and sign-in the settings choose, or null when it has nothing configured (signed out, no key). */
-    internal suspend fun resolveBackend(): ModelBackend? = settings.chosenBackend(planAuth)
+    internal suspend fun planPaused(): Boolean = false
 
-    /** Whether automatic requests stay off the server for now, after the plan's usage limit. */
-    internal suspend fun planPaused(): Boolean =
-        PlanPause.holds(settings.authMode.first() == AuthMode.CHATGPT, settings.planPausedUntil.first(), System.currentTimeMillis())
-
-    /** [resolveBackend] for what nobody asked for just now (side-button suggestions): also null during [planPaused]. */
-    internal suspend fun automaticBackend(): ModelBackend? = if (planPaused()) null else resolveBackend()
+    internal suspend fun automaticBackend(): ModelBackend? = resolveBackend()
 
     /** Ends collection when the device is needed but the accessibility service is off. */
     /** The run's user-facing failure texts, in the app language at the start of the run. */

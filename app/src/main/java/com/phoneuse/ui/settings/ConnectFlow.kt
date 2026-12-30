@@ -403,7 +403,6 @@ private fun ModelStep(
     // Only a choice when another AI can already run tasks; otherwise this one is the default anyway.
     val canKeepOther = account.ready && account.mode != mode
     var makeDefault by rememberSaveable(mode) { mutableStateOf(true) }
-    if (mode == AuthMode.CHATGPT) LaunchedEffect(Unit) { settings.claimPlanWelcome() }
 
     Row(Modifier.fillMaxWidth().padding(start = 4.dp, top = 4.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Box(Modifier.size(28.dp).clip(CircleShape).background(c.successSoft), contentAlignment = Alignment.Center) {
@@ -413,9 +412,6 @@ private fun ModelStep(
             Text(tr("${providerName(mode)} connected", "${providerName(mode)} 연결됨"), fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold, color = c.text)
             if (detail.isNotBlank()) Text(detail, fontSize = 12.sp, lineHeight = 16.sp, color = c.textSub, maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-    }
-    if (mode == AuthMode.CHATGPT) {
-        Note(tr("Requests in this app use your ChatGPT plan. The model menu shows its 5-hour and weekly usage. ", "이 앱의 요청은 ChatGPT 요금제 사용량을 써요. 5시간·주간 사용량은 모델 메뉴에서 볼 수 있어요. ") + backgroundUseNote())
     }
     Section(tr("Model", "모델"))
     Group(Modifier.padding(4.dp)) {

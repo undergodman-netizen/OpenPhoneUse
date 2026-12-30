@@ -119,7 +119,7 @@ fun UsageScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             // The plan's usage only applies to ChatGPT sign-in; with an API key only request counts are shown.
-            if (authMode == AuthMode.CHATGPT) PlanUsageCard()
+            // Daily usage breakdown (no ChatGPT plan bars in Gemini-only mode).
             RequestsCard(days)
         }
     }

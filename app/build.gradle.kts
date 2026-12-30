@@ -44,7 +44,7 @@ android {
     buildTypes {
         debug {
             // Installs beside the released app.
-            applicationIdSuffix = ".skydive"
+            applicationIdSuffix = ".opensky"
         }
         release {
             isMinifyEnabled = true
@@ -95,11 +95,6 @@ dependencies {
     implementation(libs.osmdroid)
     // Place routines: geofences (Galaxy phones have Play services; without them place routines are off).
     implementation(libs.play.services.location)
-    // Claude (Anthropic API key). Its Jackson Kotlin module needs kotlin-reflect at the compiler's version.
-    implementation(libs.anthropic.java)
-    implementation(libs.kotlin.reflect)
-
-    implementation(libs.webrtc)
 
     testImplementation(libs.junit)
     testImplementation(libs.coroutines.test)

@@ -35,7 +35,7 @@ import okhttp3.OkHttpClient
 /** "자동 · GPT-6.3 Astra", the model's name, or "모델 미선택" — how a provider's model reads in a row. */
 internal fun modelLine(p: ProviderState): String = when {
     p.model.isBlank() -> tr("No model chosen", "모델 미선택")
-    p.auto && p.mode != AuthMode.COMPATIBLE -> tr("Auto · ", "자동 · ") + modelDisplayName(p.model)
+    p.auto -> tr("Auto · ", "자동 · ") + modelDisplayName(p.model)
     else -> modelDisplayName(p.model)
 }
 
@@ -182,10 +182,10 @@ private fun ManageProvider(
             else {
                 // Here the check is this AI's own choice, whichever AI is the default.
                 val own = remember(menu) { menu.options }
-                val pinned = s.model.takeIf { !s.auto || mode == AuthMode.COMPATIBLE }
+                val pinned = s.model.takeIf { !s.auto }
                 ModelOptionList(
                     own,
-                    selectedOf = { o -> if (o.auto) s.auto && mode != AuthMode.COMPATIBLE else o.model == pinned },
+                    selectedOf = { o -> if (o.auto) s.auto else o.model == pinned },
                     onPick = { o -> scope.launch { settings.setModel(o.model.orEmpty(), mode); version++; onChanged() } },
                     onCustom = { id -> scope.launch { settings.setModel(id, mode); version++; onChanged() } },
                     loading = menu.loading,
@@ -194,10 +194,19 @@ private fun ManageProvider(
             }
         }
 
-        if (mode == AuthMode.CHATGPT) {
-            Section(tr("Plan usage", "요금제 사용량"))
-            Card { com.phoneuse.ui.usage.PlanUsageBars() }
+        val decisionsOn by settings.decisionsEnabled.collectAsState(true)
+        val decisionsModel by settings.decisionsModel.collectAsState(ModelProviders.DECISIONS_DEFAULT)
+        Section(tr("Fast Decisions (Tier 1)", "빠른 의사결정 (Tier 1)"))
+        Group {
+            SwitchRow(
+                PuIcons.Bolt,
+                tr("Gemini Decisions API", "Gemini Decisions API"),
+                tr("Routes UI steps via $decisionsModel (0 output tokens); falls back to Flash-Lite.", "$decisionsModel 모델로 UI 단계를 빠르게 처리하고 필요 시 Flash-Lite로 전환해요."),
+                decisionsOn,
+                first = true,
+            ) { v -> scope.launch { settings.setDecisionsEnabled(v) } }
         }
+        Note(tr("Free-tier API inputs may be used by Google to improve products.", "무료 등급 API 입력은 Google 제품 개선에 사용될 수 있어요."))
 
         when (connectMethod(mode)) {
             ConnectMethod.SIGN_IN -> {

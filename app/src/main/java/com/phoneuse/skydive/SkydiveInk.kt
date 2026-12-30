@@ -2,7 +2,6 @@
 // See app/src/main/java/com/phoneuse/skydive/LICENSE-freefall.
 package com.phoneuse.skydive
 
-import com.phoneuse.skydive.auth.str
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject

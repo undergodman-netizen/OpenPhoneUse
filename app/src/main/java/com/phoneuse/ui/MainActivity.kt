@@ -268,15 +268,14 @@ class MainActivity : ComponentActivity() {
 private data class OpenRequest(val id: Long, val reveal: Boolean)
 
 internal suspend fun loadAccount(settings: SettingsStore): AccountInfo {
-    val plan = com.phoneuse.auth.SettingsPlanStore(settings).load()
     val mode = settings.authMode.first()
     return AccountInfo(
         mode = mode,
-        chatGptSignedIn = plan != null,
-        email = plan?.email,
+        chatGptSignedIn = false,
+        email = null,
         hasApiKey = settings.providerKey(mode).first().isNotBlank(),
-        planEnabled = plan?.canUsePlan == true,
-        compatibleBaseUrl = settings.compatibleBaseUrl.first(),
+        planEnabled = false,
+        compatibleBaseUrl = "",
         hasModel = settings.model.first().isNotBlank(),
     )
 }

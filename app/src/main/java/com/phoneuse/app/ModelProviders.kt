@@ -4,163 +4,94 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.stringPreferencesKey
 import com.phoneuse.i18n.tr
 import com.phoneuse.model.ChatCompletionsClient
-import com.phoneuse.model.ClaudeClient
 import com.phoneuse.model.VisionProfile
 
-/** What each [AuthMode] (the model provider) brings: where its key and chosen model are kept, its model ids. */
+/**
+ * Gemini-only model provider config: keeps Google's full model catalog and automatic model selection intact,
+ * while defaulting Tier 2 generative calls to [GEMINI_DEFAULT] and Tier 1 fast decisions to [DECISIONS_DEFAULT].
+ */
 object ModelProviders {
-    const val KEY_CLAUDE = "claude_api_key"
-    const val KEY_XAI = "xai_api_key"
     const val KEY_GEMINI = "gemini_api_key"
-    const val KEY_COMPATIBLE = "compatible_api_key"
 
-    /** Fallbacks until the user picks from the provider's own list. */
-    const val GROK_DEFAULT = "grok-4"
-    const val GEMINI_DEFAULT = "gemini-flash-latest"
+    /** Default Tier 2 generative model (free-tier friendly, fast text + vision + planning). */
+    const val GEMINI_DEFAULT = "gemini-3.5-flash-lite"
 
-    const val XAI_BASE_URL = "https://api.x.ai/v1/"
+    /** Default Tier 1 Decisions API model (0 output tokens, calibrated probabilities). */
+    const val DECISIONS_DEFAULT = "gemini-decision-1"
+
     const val GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai/"
+    const val DECISIONS_URL = "https://generativelanguage.googleapis.com/v1beta/decisions"
 
-    /** The Chat Completions backend of Grok and Gemini; null for the others. */
-    fun endpoint(mode: AuthMode): ChatCompletionsClient.Endpoint? = when (mode) {
-        AuthMode.GROK -> ChatCompletionsClient.Endpoint(XAI_BASE_URL, tr("Check your xAI API key", "xAI API 키를 확인해 주세요"))
+    /** Default fallback presets before Google's model catalog is fetched. */
+    val GEMINI_PRESETS = listOf(
+        GEMINI_DEFAULT,
+        "gemini-flash-latest",
+        "gemini-flash-lite-latest",
+    )
+
+    /** The Chat Completions backend of Gemini. */
+    fun endpoint(mode: AuthMode = AuthMode.GEMINI): ChatCompletionsClient.Endpoint? = when (mode) {
         AuthMode.GEMINI -> ChatCompletionsClient.Endpoint(GEMINI_BASE_URL, tr("Check your Gemini API key", "Gemini API 키를 확인해 주세요"))
-        else -> null
     }
 
-    /** The Chat Completions backend of [AuthMode.COMPATIBLE] at the base URL the user saved. */
-    fun compatibleEndpoint(baseUrl: String): ChatCompletionsClient.Endpoint =
-        ChatCompletionsClient.Endpoint(baseUrl, tr("Check the API key for this server", "이 서버의 API 키를 확인해 주세요"))
+    /** The encrypted secret that holds Gemini's API key. */
+    fun secretName(mode: AuthMode = AuthMode.GEMINI): String = KEY_GEMINI
 
-    /** The encrypted secret that holds this provider's API key; null for the ChatGPT sign-in. */
-    fun secretName(mode: AuthMode): String? = when (mode) {
-        AuthMode.CHATGPT -> null
-        AuthMode.API_KEY -> SettingsStore.KEY_API
-        AuthMode.CLAUDE -> KEY_CLAUDE
-        AuthMode.GROK -> KEY_XAI
-        AuthMode.GEMINI -> KEY_GEMINI
-        AuthMode.COMPATIBLE -> KEY_COMPATIBLE
-    }
+    fun modelPref(mode: AuthMode = AuthMode.GEMINI): Preferences.Key<String> = MODEL_GEMINI
 
-    /** Every sign-in mode keeps its own pin. */
-    fun modelPref(mode: AuthMode): Preferences.Key<String> = when (mode) {
-        AuthMode.CHATGPT -> MODEL_CHATGPT
-        AuthMode.API_KEY -> MODEL_OPENAI
-        AuthMode.CLAUDE -> MODEL_CLAUDE
-        AuthMode.GROK -> MODEL_GROK
-        AuthMode.GEMINI -> MODEL_GEMINI
-        AuthMode.COMPATIBLE -> MODEL_COMPATIBLE
-    }
+    fun defaultModel(mode: AuthMode = AuthMode.GEMINI): String = GEMINI_DEFAULT
 
-    fun defaultModel(mode: AuthMode): String = when (mode) {
-        AuthMode.CHATGPT, AuthMode.API_KEY -> SettingsStore.DEFAULT_MODEL
-        AuthMode.CLAUDE -> ClaudeClient.DEFAULT_MODEL
-        AuthMode.GROK -> GROK_DEFAULT
-        AuthMode.GEMINI -> GEMINI_DEFAULT
-        // No id fits every server: the one model a server lists, or the one the user picks (see [upgrades]).
-        AuthMode.COMPATIBLE -> ""
-    }
-
-    fun defaultModel(prefs: Preferences, mode: AuthMode): String {
+    /** Keeps Google automatic model upgrade behavior intact when the user has not pinned a model. */
+    fun defaultModel(prefs: Preferences, mode: AuthMode = AuthMode.GEMINI): String {
         val base = defaultModel(mode)
         val saved = prefs[autoPref(mode)] ?: return base
-        return when (mode) {
-            AuthMode.CHATGPT, AuthMode.API_KEY -> ModelUpgrade.newestGpt(listOf(saved)) ?: base
-            AuthMode.COMPATIBLE -> saved
-            else -> saved.takeIf { upgradesFrom(base, it) } ?: base
-        }
+        return saved.takeIf { upgradesFrom(base, it) } ?: base
     }
 
-    /** The quick model for the fast helper and side calls; null = the chosen model (no reliable light id). */
-    fun lightModel(mode: AuthMode): String? = when (mode) {
-        AuthMode.CHATGPT, AuthMode.API_KEY -> SettingsStore.ROUTINE_LIGHT_MODEL
-        AuthMode.CLAUDE -> ClaudeClient.LIGHT_MODEL
-        AuthMode.GROK, AuthMode.GEMINI, AuthMode.COMPATIBLE -> null
-    }
+    /** Light model for helper/side calls (defaults to [GEMINI_DEFAULT] unless the user already runs it). */
+    fun lightModel(mode: AuthMode = AuthMode.GEMINI): String? = GEMINI_DEFAULT
 
-    /** [lightModel], or the newer one of its family the provider's own list showed last. */
-    fun lightModel(prefs: Preferences, mode: AuthMode): String? =
+    fun lightModel(prefs: Preferences, mode: AuthMode = AuthMode.GEMINI): String? =
         lightModel(mode)?.let { base -> prefs[autoLightPref(mode)]?.takeIf { upgradesFrom(base, it) } ?: base }
 
-    /**
-     * A saved upgrade counts only while it is a newer model of [base]'s family: when a new version moves the default
-     * to another family (Terra to Sol), an upgrade an older version saved for the old one is left behind.
-     */
     private fun upgradesFrom(base: String, saved: String): Boolean =
         saved.isNotBlank() && ModelUpgrade.newest(base, listOf(saved)) == saved
 
-    fun upgrades(mode: AuthMode, listed: List<String>): Pair<String?, String?> {
-        val main = when (mode) {
-            AuthMode.CHATGPT, AuthMode.API_KEY -> ModelUpgrade.newestGpt(listed)
-            AuthMode.COMPATIBLE -> listed.singleOrNull()
-            else -> ModelUpgrade.newest(defaultModel(mode), listed)
-        }
+    fun upgrades(mode: AuthMode = AuthMode.GEMINI, listed: List<String>): Pair<String?, String?> {
+        val main = ModelUpgrade.newest(defaultModel(mode), listed)
         return main to lightModel(mode)?.let { ModelUpgrade.newest(it, listed) }
     }
 
-    /** How [model] takes screenshots and names points: by its id, else as [mode]'s own family does. */
-    fun vision(mode: AuthMode, model: String): VisionProfile = VisionProfile.of(model, defaultModel(mode))
+    /** How [model] takes screenshots and names points: Gemini uses 0-1000 normalized coordinates. */
+    fun vision(mode: AuthMode = AuthMode.GEMINI, model: String): VisionProfile = VisionProfile.of(model, defaultModel(mode))
 
-    /** Fallback options until the provider returns its catalog. */
-    fun presets(mode: AuthMode): List<String> = when (mode) {
-        AuthMode.CHATGPT, AuthMode.API_KEY -> MODEL_PRESETS
-        AuthMode.CLAUDE -> ClaudeClient.MODELS
-        AuthMode.GROK, AuthMode.GEMINI, AuthMode.COMPATIBLE -> emptyList()
-    }
+    /** Presets shown before the live Google catalog loads; live list includes every Google chat model. */
+    fun presets(mode: AuthMode = AuthMode.GEMINI): List<String> = GEMINI_PRESETS
 
-    /** Fast mode is OpenAI's priority tier: the ChatGPT plan and an API key can ask for it, other providers have none. */
-    fun supportsFast(mode: AuthMode): Boolean = mode == AuthMode.CHATGPT || mode == AuthMode.API_KEY
+    fun supportsFast(mode: AuthMode = AuthMode.GEMINI): Boolean = false
 
-    /** Hosted web search is OpenAI's and Claude's. */
-    fun supportsWebSearch(mode: AuthMode): Boolean = mode == AuthMode.CHATGPT || mode == AuthMode.API_KEY || mode == AuthMode.CLAUDE
+    fun supportsWebSearch(mode: AuthMode = AuthMode.GEMINI): Boolean = false
 
-    // Old releases used "model" for both modes. A blank override explicitly opts out of that legacy pin.
-    fun pin(prefs: Preferences, mode: AuthMode): String? =
-        (prefs[modelPref(mode)] ?: when (mode) {
-            AuthMode.CHATGPT, AuthMode.API_KEY -> prefs[LEGACY_OPENAI]
-            else -> null
-        })?.takeIf { it.isNotBlank() }
+    fun pin(prefs: Preferences, mode: AuthMode = AuthMode.GEMINI): String? =
+        prefs[modelPref(mode)]?.takeIf { it.isNotBlank() }
 
-    fun chosenModel(prefs: Preferences, mode: AuthMode): String =
+    fun chosenModel(prefs: Preferences, mode: AuthMode = AuthMode.GEMINI): String =
         pin(prefs, mode) ?: defaultModel(prefs, mode)
 
-    /** What the key field shows while empty: the start every key of that provider has. */
-    fun keyHint(mode: AuthMode): String = when (mode) {
-        AuthMode.CLAUDE -> "sk-ant-…"
-        AuthMode.GROK -> "xai-…"
-        AuthMode.GEMINI -> "AIza…"
-        else -> "sk-…"
-    }
+    fun keyHint(mode: AuthMode = AuthMode.GEMINI): String = "AIza…"
 
-    fun label(mode: AuthMode): String = when (mode) {
-        AuthMode.CHATGPT -> tr("ChatGPT subscription", "ChatGPT 구독")
-        AuthMode.API_KEY -> tr("OpenAI API key", "OpenAI API 키")
-        AuthMode.CLAUDE -> "Claude"
-        AuthMode.GROK -> "Grok"
-        AuthMode.GEMINI -> "Gemini"
-        AuthMode.COMPATIBLE -> tr("Your own server", "직접 쓰는 서버")
-    }
+    fun label(mode: AuthMode = AuthMode.GEMINI): String = "Gemini"
 
     /**
-     * The model ids [mode]'s own models endpoint lists for [apiKey], chat models only.
-     * [baseUrl] is [AuthMode.COMPATIBLE]'s server. Throws [com.phoneuse.model.ModelException]
-     * on a bad key or a network error.
+     * Lists every chat-capable Gemini model from Google's models endpoint (preserving Google's full model list).
      */
-    suspend fun listModels(mode: AuthMode, apiKey: String, http: okhttp3.OkHttpClient, baseUrl: String = ""): List<String> =
+    suspend fun listModels(mode: AuthMode = AuthMode.GEMINI, apiKey: String, http: okhttp3.OkHttpClient, baseUrl: String = ""): List<String> =
         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-            when (mode) {
-                AuthMode.CLAUDE -> ClaudeClient.listModels(ClaudeClient.sdkClient(apiKey))
-                AuthMode.GROK, AuthMode.GEMINI -> ChatCompletionsClient.listModels(endpoint(mode)!!, apiKey, http).filter(::chatCapable)
-                AuthMode.COMPATIBLE -> ChatCompletionsClient.listModels(compatibleEndpoint(baseUrl), apiKey, http).filter(::chatCapable)
-                // [apiKey] is the plan sign-in's access token: the account's own catalog, in the server's order.
-                AuthMode.CHATGPT -> com.phoneuse.auth.PlanModels.list(http, apiKey)
-                AuthMode.API_KEY -> com.phoneuse.auth.PlanModels.list(http, apiKey).filter(::openAiChatModel).sorted()
-            }
+            ChatCompletionsClient.listModels(endpoint(mode)!!, apiKey, http).filter(::chatCapable)
         }
 
     /**
-     * Whether [e] from [listModels] means the provider refused the key or sign-in, not a network or server fault:
-     * 401/403, or Gemini's 400 with API_KEY_INVALID ("API key not valid").
+     * Whether [e] means Google refused the API key (401/403 or 400 API_KEY_INVALID).
      */
     fun keyRejected(e: com.phoneuse.model.ModelException): Boolean {
         if (e.status == 401 || e.status == 403) return true
@@ -168,38 +99,19 @@ object ModelProviders {
         return e.status == 400 && (m.contains("API_KEY_INVALID") || m.contains("API key not valid", ignoreCase = true))
     }
 
-    /** Model ids a provider's list holds that cannot drive the agent (embeddings, image and speech models). */
+    /** Model ids that cannot drive the generative agent (embeddings, image/video, audio, live, decision-only). */
     fun chatCapable(id: String): Boolean {
         val lower = id.lowercase()
         return NOT_CHAT.none { it in lower }
     }
 
-    /** An OpenAI API model that can drive the agent: the gpt, chatgpt and o families, without speech or search ones. */
-    fun openAiChatModel(id: String): Boolean {
-        val lower = id.lowercase()
-        val family = lower.startsWith("gpt-") || lower.startsWith("chatgpt-") || OPENAI_O.containsMatchIn(lower)
-        return family && chatCapable(lower) && OPENAI_NOT_CHAT.none { it in lower }
-    }
+    private val NOT_CHAT = listOf("embedding", "imagen", "imagine", "-image", "veo", "tts", "aqa", "audio", "live", "lyria", "robotics", "decision")
 
-    private val OPENAI_O = Regex("""^o\d""")
-    private val OPENAI_NOT_CHAT = listOf("transcribe", "search", "realtime", "moderation", "instruct")
-
-    private val NOT_CHAT = listOf("embedding", "imagen", "imagine", "-image", "veo", "tts", "aqa", "audio", "live", "lyria", "robotics")
-
-    private val LEGACY_OPENAI = stringPreferencesKey("model")
-    private val MODEL_CHATGPT = stringPreferencesKey("model_chatgpt")
-    private val MODEL_OPENAI = stringPreferencesKey("model_openai_api")
-    private val MODEL_CLAUDE = stringPreferencesKey("model_claude")
-    private val MODEL_GROK = stringPreferencesKey("model_grok")
     private val MODEL_GEMINI = stringPreferencesKey("model_gemini")
-    private val MODEL_COMPATIBLE = stringPreferencesKey("model_compatible")
 
-    /** Where the newer default and light model found in [mode]'s own list are kept. */
-    fun autoPref(mode: AuthMode): Preferences.Key<String> = stringPreferencesKey(
-        when (mode) {
-            AuthMode.CHATGPT, AuthMode.API_KEY -> "auto_gpt_" // Ignore old Sol-only upgrades.
-            else -> "auto_model_"
-        } + mode.name.lowercase(),
-    )
-    fun autoLightPref(mode: AuthMode): Preferences.Key<String> = stringPreferencesKey("auto_light_model_" + mode.name.lowercase())
+    fun autoPref(mode: AuthMode = AuthMode.GEMINI): Preferences.Key<String> =
+        stringPreferencesKey("auto_model_" + mode.name.lowercase())
+
+    fun autoLightPref(mode: AuthMode = AuthMode.GEMINI): Preferences.Key<String> =
+        stringPreferencesKey("auto_light_model_" + mode.name.lowercase())
 }

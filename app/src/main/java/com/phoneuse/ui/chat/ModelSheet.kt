@@ -128,7 +128,7 @@ private fun ModelSheetContent(
                     }) else null,
                 )
                 if (menu.provider.needsPlanConsent) PlanConsentRow() else {
-                    if (menu.mode == AuthMode.CHATGPT) PlanUsageBars(Modifier.padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp))
+                    // No ChatGPT plan usage bars in Gemini-only mode.
                     ModelOptionList(
                         menu.options,
                         onPick = { o ->

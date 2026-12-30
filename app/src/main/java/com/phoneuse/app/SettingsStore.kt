@@ -23,8 +23,8 @@ import kotlinx.coroutines.withContext
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
-/** The model provider; [COMPATIBLE] is any OpenAI-compatible server at a base URL (see [CompatibleEndpoints]). */
-enum class AuthMode { CHATGPT, API_KEY, CLAUDE, GROK, GEMINI, COMPATIBLE }
+/** The model provider (Gemini-only in OpenSkyPhone; legacy stored values migrate cleanly to GEMINI). */
+enum class AuthMode { GEMINI }
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
@@ -52,7 +52,7 @@ data class QuietHours(val on: Boolean = true, val startMin: Int = 23 * 60, val e
     }
 }
 
-val MODEL_PRESETS = listOf(SettingsStore.DEFAULT_MODEL, "gpt-6.2-sol", "gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-astra", "gpt-6-luna", "gpt-5.6-terra")
+val MODEL_PRESETS = ModelProviders.GEMINI_PRESETS
 
 class SettingsStore internal constructor(
     private val store: DataStore<Preferences>,
@@ -60,9 +60,7 @@ class SettingsStore internal constructor(
 ) {
     constructor(context: Context, secrets: SecretBox = KeystoreSecretBox()) : this(context.applicationContext.dataStore, secrets)
 
-    val authMode: Flow<AuthMode> = store.data.map { prefs ->
-        prefs[AUTH_MODE]?.let { s -> AuthMode.entries.firstOrNull { it.name == s } } ?: AuthMode.CHATGPT
-    }
+    val authMode: Flow<AuthMode> = store.data.map { modeOf(it) }
 
     val apiKey: Flow<String> = store.data
         .onStart { migratePlaintextApiKey() }
@@ -76,9 +74,16 @@ class SettingsStore internal constructor(
         val prefs = store.data.first()
         val mode = modeOf(prefs)
         return ModelSelection(
-            mode, ModelProviders.chosenModel(prefs, mode), ModelProviders.lightModel(prefs, mode),
-            if (mode == AuthMode.COMPATIBLE) prefs[COMPATIBLE_BASE_URL].orEmpty() else "",
+            mode, ModelProviders.chosenModel(prefs, mode), ModelProviders.lightModel(prefs, mode), "",
         )
+    }
+
+    /** Whether Tier 1 Gemini Decisions API fast routing is enabled (default: true). */
+    val decisionsEnabled: Flow<Boolean> = store.data.map { it[DECISIONS_ENABLED] ?: true }
+
+    /** The Decisions API model ID (default: gemini-decision-1; editable in Settings). */
+    val decisionsModel: Flow<String> = store.data.map {
+        it[DECISIONS_MODEL]?.trim()?.takeIf { s -> s.isNotEmpty() } ?: ModelProviders.DECISIONS_DEFAULT
     }
 
     /** Fast mode (OpenAI's priority tier, see [ModelProviders.supportsFast]); on until the user turns it off. */
@@ -93,59 +98,25 @@ class SettingsStore internal constructor(
         return if (name == KEY_API) apiKey else store.data.map { prefs -> prefs[secretKey(name)]?.let { openSecret(it) } ?: "" }
     }
 
-    /** [AuthMode.COMPATIBLE]'s server, a base URL ending with a slash; empty until one is saved. */
-    val compatibleBaseUrl: Flow<String> = store.data.map { it[COMPATIBLE_BASE_URL] ?: "" }
+    /** Legacy compatible server URL (no longer used in Gemini-only mode). */
+    val compatibleBaseUrl: Flow<String> = store.data.map { "" }
 
-    // Remember manual choices per normalized endpoint. Never retain old credentials or catalog guesses.
-    private fun serverPin(url: String): Preferences.Key<String> {
-        val digest = java.security.MessageDigest.getInstance("SHA-256").digest(url.toByteArray())
-        return stringPreferencesKey("model_server_" + java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest))
-    }
+    suspend fun saveCompatibleServer(@Suppress("UNUSED_PARAMETER") baseUrl: String, @Suppress("UNUSED_PARAMETER") apiKey: String) = Unit
 
-    suspend fun saveCompatibleServer(baseUrl: String, apiKey: String) {
-        val key = secretKey(ModelProviders.KEY_COMPATIBLE)
-        val sealed = apiKey.trim().takeIf { it.isNotEmpty() }?.let { sealSecret(it) }
-        store.edit { prefs ->
-            if (sealed == null) prefs.remove(key) else prefs[key] = sealed
-            val previous = prefs[COMPATIBLE_BASE_URL]
-            if (previous == baseUrl) return@edit
-            val currentPin = ModelProviders.modelPref(AuthMode.COMPATIBLE)
-            val previousModel = prefs.remove(currentPin)
-            if (previous != null && !previousModel.isNullOrBlank()) prefs[serverPin(previous)] = previousModel
-            prefs[COMPATIBLE_BASE_URL] = baseUrl
-            prefs.remove(serverPin(baseUrl))?.let { prefs[currentPin] = it }
-            prefs.remove(ModelProviders.autoPref(AuthMode.COMPATIBLE))
-            prefs.remove(ModelProviders.autoLightPref(AuthMode.COMPATIBLE))
-        }
-    }
+    /** Legacy cleanup hook kept for compatibility. */
+    suspend fun clearCompatibleServer() = Unit
 
-    /** Forgets [AuthMode.COMPATIBLE]'s server, its key and every model chosen for it. */
-    suspend fun clearCompatibleServer() {
-        store.edit { prefs ->
-            prefs.remove(secretKey(ModelProviders.KEY_COMPATIBLE))
-            prefs.remove(COMPATIBLE_BASE_URL)
-            prefs.remove(ModelProviders.modelPref(AuthMode.COMPATIBLE))
-            prefs.remove(ModelProviders.autoPref(AuthMode.COMPATIBLE))
-            prefs.remove(ModelProviders.autoLightPref(AuthMode.COMPATIBLE))
-            prefs.asMap().keys.filter { it.name.startsWith("model_server_") }.forEach { prefs.remove(it) }
-        }
-    }
-
-    /** The model [mode] would use (its pin, else its default), whichever provider is chosen now. */
+    /** The model [mode] would use (its pin, else its default). */
     fun modelFor(mode: AuthMode): Flow<String> = store.data.map { ModelProviders.chosenModel(it, mode) }
 
     /** [mode] follows its newest supported model (nothing pinned). */
     fun modelAutoFor(mode: AuthMode): Flow<Boolean> = store.data.map { ModelProviders.pin(it, mode) == null }
 
-    internal suspend fun compatibleCredentials(): Pair<String, String> {
-        val prefs = store.data.first()
-        val key = prefs[secretKey(ModelProviders.KEY_COMPATIBLE)]?.let { openSecret(it) }
-        return prefs[COMPATIBLE_BASE_URL].orEmpty() to key.orEmpty()
-    }
+    internal suspend fun compatibleCredentials(): Pair<String, String> = "" to ""
 
     suspend fun setProviderKey(mode: AuthMode, v: String) {
-        val name = ModelProviders.secretName(mode) ?: return
-        if (name == KEY_API) setApiKey(v) else writeSecret(name, v.trim().ifEmpty { null })
+        val name = ModelProviders.secretName(mode)
+        writeSecret(name, v.trim().ifEmpty { null })
     }
 
     /** Board Memory "기억 끄기": memories are neither put into the prompt nor saved; on by default. */
@@ -301,20 +272,27 @@ class SettingsStore internal constructor(
     suspend fun automaticModel(mode: AuthMode) = ModelProviders.defaultModel(store.data.first(), mode)
 
     /** Keeps the newest default and light model of [mode] that its own model list [listed] holds. */
-    suspend fun rememberListedModels(mode: AuthMode, listed: List<String>, baseUrl: String = "") {
+    suspend fun rememberListedModels(mode: AuthMode, listed: List<String>, @Suppress("UNUSED_PARAMETER") baseUrl: String = "") {
         if (listed.isEmpty()) return
         val (default, light) = ModelProviders.upgrades(mode, listed)
         store.edit { prefs ->
-            if (mode == AuthMode.COMPATIBLE && prefs[COMPATIBLE_BASE_URL].orEmpty() != baseUrl) return@edit
-            // An incomplete GPT catalog (e.g. only specialist models) must not discard the last usable pick.
-            if (default != null) prefs[ModelProviders.autoPref(mode)] = default
-            else if (mode != AuthMode.CHATGPT && mode != AuthMode.API_KEY) prefs.remove(ModelProviders.autoPref(mode))
+            if (default != null) prefs[ModelProviders.autoPref(mode)] = default else prefs.remove(ModelProviders.autoPref(mode))
             if (light != null) prefs[ModelProviders.autoLightPref(mode)] = light else prefs.remove(ModelProviders.autoLightPref(mode))
         }
     }
 
-    private fun modeOf(prefs: Preferences): AuthMode =
-        prefs[AUTH_MODE]?.let { s -> AuthMode.entries.firstOrNull { it.name == s } } ?: AuthMode.CHATGPT
+    suspend fun setDecisionsEnabled(v: Boolean) {
+        store.edit { it[DECISIONS_ENABLED] = v }
+    }
+
+    suspend fun setDecisionsModel(v: String) {
+        val clean = v.trim()
+        store.edit { prefs ->
+            if (clean.isEmpty()) prefs.remove(DECISIONS_MODEL) else prefs[DECISIONS_MODEL] = clean
+        }
+    }
+
+    private fun modeOf(@Suppress("UNUSED_PARAMETER") prefs: Preferences): AuthMode = AuthMode.GEMINI
 
     suspend fun setFastMode(v: Boolean) {
         store.edit { it[FAST_MODE] = v }
@@ -407,15 +385,15 @@ class SettingsStore internal constructor(
     }
 
     companion object {
-        const val DEFAULT_MODEL = "gpt-6.3-astra"
-        const val DEFAULT_FAST_MODE = true
+        const val DEFAULT_MODEL = ModelProviders.GEMINI_DEFAULT
+        const val DEFAULT_FAST_MODE = false
         /** "Ideas for this screen" until the user picks "Talk right away", which may open the microphone by itself. */
         val DEFAULT_ASSIST_ACTION: AssistAction = AssistAction.SUGGEST
         /** Dictation follows the device language until the user picks one. */
         val DEFAULT_VOICE_LANGUAGE: VoiceLanguage = VoiceLanguage.SYSTEM
-        /** OpenAI's light model: the fast helper and side calls (see [ModelProviders.lightModel]). */
-        const val ROUTINE_LIGHT_MODEL = "gpt-6-luna"
-        /** The fast helper's model: quick, with a large quota. */
+        /** Light model for helper and side calls. */
+        const val ROUTINE_LIGHT_MODEL = ModelProviders.GEMINI_DEFAULT
+        /** The fast helper's model. */
         const val HELPER_MODEL = ROUTINE_LIGHT_MODEL
         /**
          * How long the main model thinks. No longer a setting: medium keeps simple tasks quick, and the fast helper
@@ -423,16 +401,21 @@ class SettingsStore internal constructor(
          */
         const val REASONING_EFFORT = "medium"
         const val KEY_API = "api_key"
-        /** Sign in with ChatGPT plan usage: the sign-in, each account's registration and this install's host id. */
+        /** Sign in with ChatGPT plan usage: retired keys kept only so migration/cleanup tests keep compiling. */
         const val KEY_PLAN_TOKENS = "chatgpt_plan_tokens"
         const val KEY_PLAN_REGISTRATIONS = "chatgpt_plan_registrations"
-        /** The one client id per install of earlier builds; becomes a registration when next read. */
         const val KEY_PLAN_CLIENT = "chatgpt_plan_client"
         const val KEY_PLAN_HOST = "chatgpt_plan_host"
 
         private val LEGACY_API_KEY = stringPreferencesKey("api_key")
-        /** The older ChatGPT sign-in's tokens; see [dropRetiredSecrets]. */
-        private val RETIRED_SECRETS = listOf(stringPreferencesKey("secret_chatgpt_tokens"))
+        /** Retired non-Gemini provider tokens; wiped silently on startup. */
+        private val RETIRED_SECRETS = listOf(
+            stringPreferencesKey("secret_chatgpt_tokens"),
+            stringPreferencesKey("secret_claude_api_key"),
+            stringPreferencesKey("secret_xai_api_key"),
+            stringPreferencesKey("secret_compatible_api_key"),
+            stringPreferencesKey("secret_skydive_tokens"),
+        )
         /** The usage limit's switches, the home tiles, notification analysis and the daily summary; see [dropRetiredPrefs]. */
         private val RETIRED_PREFS: List<Preferences.Key<*>> = listOf(
             booleanPreferencesKey("usage_alert_80"), booleanPreferencesKey("usage_auto_fast_off"), stringPreferencesKey("today_layout"),
@@ -443,8 +426,7 @@ class SettingsStore internal constructor(
             stringPreferencesKey("screen_content"),
             // "펼친 화면에서": unfolded screens show the single chat now.
             stringPreferencesKey("unfolded_layout"),
-            // "추론 강도", "빠른 도우미" and "루틴은 가벼운 모델로": automatic now (medium effort, the helper always on
-            // where the provider has a light model, routines on the chosen model).
+            // "추론 강도", "빠른 도우미" and "루틴은 가벼운 모델로": automatic now.
             stringPreferencesKey("reasoning_effort"), booleanPreferencesKey("helper_model"), booleanPreferencesKey("routine_light_model"),
         )
         private val NOTIF_ASKED = booleanPreferencesKey("notifications_asked")
@@ -452,6 +434,8 @@ class SettingsStore internal constructor(
         private val PLAN_PAUSED_UNTIL = longPreferencesKey("plan_paused_until")
         private val AUTH_MODE = stringPreferencesKey("auth_mode")
         private val COMPATIBLE_BASE_URL = stringPreferencesKey("compatible_base_url")
+        private val DECISIONS_ENABLED = booleanPreferencesKey("gemini_decisions_enabled")
+        private val DECISIONS_MODEL = stringPreferencesKey("gemini_decisions_model")
         private val FAST_MODE = booleanPreferencesKey("fast_mode")
         private val THEME = stringPreferencesKey("theme_mode")
         private val WEB_SEARCH = booleanPreferencesKey("web_search")

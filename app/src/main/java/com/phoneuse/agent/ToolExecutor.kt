@@ -240,6 +240,10 @@ class ToolExecutor(
     /** The app the last open_app / open_route opened; its settle is short when that app was already in front. */
     private var launchedPackage: String? = null
 
+    /** Monotonic screen version guard protecting tap/coordinate calls against acting on stale UI. */
+    val versionGuard = com.phoneuse.router.ScreenVersionGuard()
+    val screenVersion: Long get() = versionGuard.current
+
     /** Settle and screen-read time of the calls since the loop last reset it (step timing log). */
     val clock = ToolClock()
 
@@ -590,7 +594,7 @@ class ToolExecutor(
                 "screenshot" -> screenshotTool()
                 "get_screen" -> observe()
                 "batch" -> batch(args, current ?: return error("no screen"), context)
-                in BATCH_TOOLS -> {
+                "tap_coordinate", in BATCH_TOOLS -> {
                     // The settle compares against the live screen the step acted on, when it read one.
                     val result = runStep(name, args, current, targetCheck = context.targetCheck,
                         onPartial = context::recordFact) ?: return cancelled()
@@ -723,6 +727,10 @@ class ToolExecutor(
         when (tool) {
             "tap", "long_press" -> {
                 val seen = need(screenOrNull)
+                val requestedVersion = args.prim("screen_version")?.content?.toLongOrNull()
+                if (requestedVersion != null && versionGuard.check(requestedVersion) is com.phoneuse.router.ScreenVersionGuard.CheckResult.Stale) {
+                    throw StaleTarget(liveScreen(live))
+                }
                 val before = liveScreen(live)
                 val initial = liveTarget(args, seen, before)
                 if (targetCheck != null && (initial.index == null || targetCheck(before) != initial.index)) throw StaleTarget(before)
@@ -888,6 +896,34 @@ class ToolExecutor(
                 if (panel != null) {
                     if (panel != uri) throw StepFail("Settings launch changed")
                 } else if (!device.openUri(uri)) throw StepFail("$tool failed")
+            }
+            "tap_coordinate" -> {
+                val seen = need(screenOrNull)
+                val xNorm = args.prim("x_norm")?.content?.toDoubleOrNull()
+                    ?: throw ArgException("x_norm required (0.0..1.0)")
+                val yNorm = args.prim("y_norm")?.content?.toDoubleOrNull()
+                    ?: throw ArgException("y_norm required (0.0..1.0)")
+                val reqVersion = args.prim("screen_version")?.content?.toLongOrNull()
+                    ?: throw ArgException("screen_version required")
+                val before = liveScreen(live)
+                val check = versionGuard.validateCoordinateTap(
+                    xNorm = xNorm,
+                    yNorm = yNorm,
+                    screenVersion = reqVersion,
+                    displayWidth = before.displayWidth,
+                    displayHeight = before.displayHeight,
+                )
+                val allowedCoord = when (check) {
+                    is com.phoneuse.router.ScreenVersionGuard.TapValidation.CoordinateAllowed -> check
+                    is com.phoneuse.router.ScreenVersionGuard.TapValidation.RejectedStale -> throw StaleTarget(before)
+                    is com.phoneuse.router.ScreenVersionGuard.TapValidation.Invalid -> throw ArgException(check.reason)
+                    is com.phoneuse.router.ScreenVersionGuard.TapValidation.ElementAllowed -> throw ArgException("unexpected element validation")
+                }
+                val gate = allowed("tap", before.elementAt(allowedCoord.xPx, allowedCoord.yPx), before, args)
+                if (gate == Gate.DENIED) return null
+                actedOn = before
+                checkInstruction()
+                if (!device.tap(allowedCoord.xPx, allowedCoord.yPx)) throw StepFail("tap_coordinate failed")
             }
             "wait" -> delay(args.requireInt("ms").coerceIn(0, MAX_WAIT_MS).toLong())
             else -> throw StepFail("unknown tool $tool")
@@ -1730,7 +1766,10 @@ class ToolExecutor(
         if (previous != null && previous.session == seenInterruptions && !tree.truncated &&
             tree.packageName != null && tree.roots.isNotEmpty() && previous.tree == tree
         ) return previous.screen
-        return ScreenRead(tree, seenInterruptions).also { lastRead = it }.screen
+        return ScreenRead(tree, seenInterruptions).also {
+            lastRead = it
+            versionGuard.nextVersion()
+        }.screen
     }
 
     private suspend fun settled(head: String, afterTool: String? = null, baseline: CompressedScreen? = null): ToolResult =

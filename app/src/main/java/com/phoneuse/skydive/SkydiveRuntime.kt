@@ -1,32 +1,36 @@
 package com.phoneuse.skydive
 
 import android.Manifest
+import android.accessibilityservice.GestureDescription
 import android.app.KeyguardManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.os.SystemClock
+import android.graphics.Path
+import android.os.Build
 import android.util.Log
+import android.view.WindowManager
 import com.phoneuse.app.AppGraph
+import com.phoneuse.app.Source
 import com.phoneuse.i18n.tr
-import com.phoneuse.overlay.OverlayUserGate
+import com.phoneuse.router.ContextualAction
+import com.phoneuse.router.GestureGeometry
+import com.phoneuse.router.LocalIntentParser
+import com.phoneuse.router.ParsedIntent
+import com.phoneuse.router.ScreenClassifier
 import com.phoneuse.service.PhoneUseAccessibilityService
-import com.phoneuse.skydive.auth.ChatGptLogin
-import com.phoneuse.skydive.auth.ChatGptSignIn
-import com.phoneuse.skydive.auth.SubscriptionAccess
 import com.phoneuse.skydive.bubble.SkydiveBubble
 import com.phoneuse.ui.MainActivity
 import com.phoneuse.ui.chat.asChatRunner
+import com.phoneuse.voice.VoiceRecognizer
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.awaitClose
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -41,23 +45,31 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 
 /**
- * Drives this phone with OpenAI Skydive through the undocumented endpoint freefall
- * found. [open] floats the bubble; nothing connects until the user types or talks there. One session at a time, and
- * never beside an agent run. Main thread.
+ * Lightweight Gemini Live account placeholder so Settings/Permissions keep compiling
+ * without any ChatGPT/OpenAI/WebRTC auth.
+ */
+internal object NoOrbAccount {
+    val label: StateFlow<String?> = MutableStateFlow(null).asStateFlow()
+    val loaded: StateFlow<Boolean> = MutableStateFlow(true).asStateFlow()
+    suspend fun load() = Unit
+    suspend fun signOut() = Unit
+}
+
+/**
+ * Reuses the existing floating orb ([SkydiveBubble]) and ink overlay, wired directly into
+ * OpenPhoneUse's main chat relay (`AppGraph.runner`) powered by the 3-tier Gemini hybrid brain:
+ * - Tier 0: Local intent parsing, direct deep links, GestureGeometry vector strokes, ScreenMode
+ * - Tier 1: Gemini Decisions API (`gemini-decision-1`, 0 output tokens)
+ * - Tier 2: `gemini-3.5-flash-lite`
+ *
+ * Uses zero-cost on-device [VoiceRecognizer] instead of WebRTC/ChatGPT Skydive. Main thread.
  */
 internal object SkydiveRuntime : LiveSession, SkydiveBubble.Actions {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
-    private val login = ChatGptLogin()
-    private var factory: ScreenWebRtcFactory? = null
 
-    val account by lazy { SkydiveAccount(AppGraph.settings, login).also { scope.launch { it.load() } } }
-    private val tokensToSave = kotlinx.coroutines.channels.Channel<com.phoneuse.skydive.auth.ChatGptTokens>(1)
-    val signIn = ChatGptSignIn(login) { tokensToSave.trySend(it) }
-    private var signInJob: Job? = null
+    val account = NoOrbAccount
 
     private val backgroundSince: StateFlow<Long?> by lazy {
         AppGraph.uiVisible
@@ -67,80 +79,49 @@ internal object SkydiveRuntime : LiveSession, SkydiveBubble.Actions {
 
     private val _progress = MutableStateFlow<SessionProgress?>(null)
     override val progress: StateFlow<SessionProgress?> = _progress.asStateFlow()
+
     private val _open = MutableStateFlow(false)
-
-    /** The bubble floats. */
     val open: StateFlow<Boolean> = _open.asStateFlow()
-    private val _leaveApp = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
 
-    /** Skydive works in the other apps: the activity goes to the back when the bubble comes up or gets an instruction. */
+    private val _listening = MutableStateFlow(false)
+    val listening: StateFlow<Boolean> = _listening.asStateFlow()
+
+    private val _leaveApp = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     val leaveApp: SharedFlow<Unit> = _leaveApp.asSharedFlow()
 
-    /** The bubble needs something only the app's Skydive sheet can do (sign in, a permission). */
     val setupRequested = MutableStateFlow(false)
 
     val chat by lazy { SkydiveChat(AppGraph.chats, this, scope) }
 
-    /** The chat screen's runner: the normal agent, and the Skydive session shown in its conversation. */
-    val chatRunner by lazy { SkydiveChatRunner(AppGraph.runner.asChatRunner(), chat, scope) }
+    /** Main chat screen runner (relays straight to the normal 3-tier Gemini agent!). */
+    val chatRunner by lazy { AppGraph.runner.asChatRunner() }
 
     private var app: Context? = null
     private var bubble: SkydiveBubble? = null
     private var bubbleJob: Job? = null
-    private var agent: SkydiveAgent? = null
-    private var live: AccessibilitySkydiveSession? = null
-    private var checking = false
-
-    /** The next session starts a new conversation: the bubble has just come up. */
-    private var fresh = true
-
-    /** The next session starts with the microphone on. */
-    private var talkFirst = false
-
-    /** Typed before the session had an agent. */
-    private val early = mutableListOf<String>()
-    private var activeAt = 0L
-
-    fun startSignIn() {
-        if (signInJob?.isActive == true) return
-        signInJob = scope.launch { if (signIn.run()) account.save(tokensToSave.receive()) }
-    }
-
-    fun cancelSignIn() {
-        signInJob?.cancel()
-        signIn.reset()
-    }
-
-    fun signOut() {
-        stop()
-        scope.launch { account.signOut() }
-    }
+    private var voice: VoiceRecognizer? = null
+    private var voiceLevel = 0f
+    private var pendingSendJob: Job? = null
 
     fun hasMicrophone(context: Context) =
         context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    /** Why a session cannot start now, or null. */
     override fun blocker(): String? = when {
         AppGraph.runner.running.value -> tr("Start this when the current task finishes.", "지금 작업이 끝난 뒤에 시작해 주세요.")
         PhoneUseAccessibilityService.instance == null -> tr("Turn on the accessibility service first.", "접근성 서비스를 먼저 켜 주세요.")
-        !checking && account.label.value == null -> tr("Sign in to ChatGPT first.", "ChatGPT 로그인이 필요해요.")
         else -> null
     }
 
-    /** Floats the bubble, or opens the Skydive sheet when the sign-in or the accessibility service is missing. */
     suspend fun openOrSetUp(context: Context) {
-        account.loaded.first { it }
-        if (account.label.value == null || PhoneUseAccessibilityService.instance == null) openSettings(context) else open(context)
+        if (PhoneUseAccessibilityService.instance == null) openSettings(context) else open(context)
     }
 
-    /** Call while one of our activities is on screen: only then may the microphone service start. */
     fun open(context: Context) {
         val service = PhoneUseAccessibilityService.instance ?: return
         app = service.applicationContext
         if (bubble == null) {
-            backgroundSince // starts following the app's visibility
-            fresh = true
-            val shown = SkydiveBubble(service, this) { factory?.screenLevel?.level ?: 0f }
+            backgroundSince
+            val shown = SkydiveBubble(service, this) { voiceLevel }
             bubble = shown
             _open.value = true
             bubbleJob = scope.launch {
@@ -148,10 +129,10 @@ internal object SkydiveRuntime : LiveSession, SkydiveBubble.Actions {
                     PhoneUseAccessibilityService.connected.first { !it }
                     close()
                 }
-                // Not over our own app, where Skydive sees nothing, over the lock screen, or in a normal task's screenshots.
                 launch {
-                    combine(backgroundSince, AppGraph.runner.running, locked(service)) { since, task, locked -> since != null && !task && !locked }
-                        .collect(shown::setVisible)
+                    combine(backgroundSince, AppGraph.runner.running, locked(service)) { since, task, locked ->
+                        since != null && !task && !locked
+                    }.collect(shown::setVisible)
                 }
                 shown.show(this)
             }
@@ -177,12 +158,15 @@ internal object SkydiveRuntime : LiveSession, SkydiveBubble.Actions {
     }
 
     fun enableMicrophone(context: Context) {
-        if (bubble != null && hasMicrophone(context) && !SkydiveService.ready.value) SkydiveService.start(context.applicationContext)
+        if (bubble != null && hasMicrophone(context) && !SkydiveService.ready.value) {
+            SkydiveService.start(context.applicationContext)
+        }
     }
 
-    /** Ends any session and takes the bubble away. */
     override fun close() {
         stop()
+        voice?.destroy()
+        voice = null
         val shown = bubble ?: return
         bubble = null
         _open.value = false
@@ -192,183 +176,164 @@ internal object SkydiveRuntime : LiveSession, SkydiveBubble.Actions {
     }
 
     override fun submit(text: String) {
-        if (chat.running.value) chat.followUp(text) else begin(text, talk = false)
+        val clean = text.trim()
+        if (clean.isEmpty()) return
+        pendingSendJob?.cancel()
+        handleCommand(clean)
     }
 
     override fun toggleVoice() {
-        val session = live
-        when {
-            !chat.running.value -> withMicrophone { begin("", talk = true) }
-            session == null -> Unit // still starting
-            session.hasMicrophone -> bubble?.setVoice(session.setVoice(!session.voice))
-            // This session began before the microphone was allowed.
-            else -> withMicrophone {
-                scope.launch {
-                    chat.stopAndWait()
-                    begin("", talk = true)
+        val ctx = app ?: PhoneUseAccessibilityService.instance?.applicationContext ?: return
+        if (!hasMicrophone(ctx)) {
+            openSettings(ctx)
+            return
+        }
+        if (_listening.value) {
+            voice?.stop()
+            _listening.value = false
+            voiceLevel = 0f
+            return
+        }
+        val recognizer = voice ?: VoiceRecognizer(
+            context = ctx,
+            onText = { spoken ->
+                _listening.value = false
+                voiceLevel = 0f
+                val clean = spoken.trim()
+                if (clean.isNotEmpty()) handleSpoken(clean)
+            },
+            onPartial = { partial ->
+                bubble?.notice(partial.take(80))
+            },
+            onInterrupted = {
+                _listening.value = false
+                voiceLevel = 0f
+            },
+            onAudioActivity = {
+                voiceLevel = 0.7f
+            },
+        ).also { voice = it }
+        _listening.value = true
+        val lang = java.util.Locale.getDefault().toLanguageTag()
+        recognizer.start(lang)
+    }
+
+    /** Routes spoken commands through Tier 0 ScreenMode awareness before relaying to the main chat agent. */
+    private fun handleSpoken(text: String) {
+        val intent = LocalIntentParser.parse(text)
+        if (intent is ParsedIntent.DrawShape) {
+            dispatchShape(intent.shape)
+            bubble?.notice(tr("Drew ${intent.shape.name.lowercase()}", "${intent.shape.name.lowercase()} 그렸어요"))
+            return
+        }
+        if (intent is ParsedIntent.Unknown) {
+            val svc = PhoneUseAccessibilityService.instance
+            if (svc != null) {
+                val activePkg = runCatching { svc.rootInActiveWindow?.packageName?.toString().orEmpty() }.getOrDefault("")
+                val mode = ScreenClassifier.classifySignals(activePkg, hasEditableNode = true)
+                val ctxAction = ScreenClassifier.interpretBareUtterance(mode, text)
+                if (ctxAction is ContextualAction.ArmChatSend) {
+                    // 1.5s cancelable amber ring window before relaying bare chat text.
+                    bubble?.notice(tr("Sending in 1.5s… tap orb to cancel", "1.5초 후 보내기… 취소하려면 탭"))
+                    pendingSendJob?.cancel()
+                    pendingSendJob = scope.launch {
+                        delay(ctxAction.cancelDelayMs)
+                        handleCommand("type and send: ${ctxAction.text}")
+                    }
+                    return
                 }
+            }
+        }
+        handleCommand(text)
+    }
+
+    /** Relays the command straight into the main OpenPhoneUse chat conversation (3-tier Gemini brain). */
+    private fun handleCommand(text: String) {
+        val intent = LocalIntentParser.parse(text)
+        if (intent is ParsedIntent.DrawShape) {
+            dispatchShape(intent.shape)
+            return
+        }
+        scope.launch {
+            val conversationId = AppGraph.runner.activeConversation.value
+            val started = AppGraph.runner.send(
+                conversationId = conversationId,
+                text = text,
+                source = Source.APP,
+            )
+            if (!started) {
+                bubble?.notice(tr("Finish the current task first.", "현재 작업을 먼저 끝내 주세요."))
             }
         }
     }
 
-    private fun begin(text: String, talk: Boolean) {
-        if (agent != null) return // the offline check
-        val blocked = blocker()
-        if (blocked != null) {
-            bubble?.said(text)
-            bubble?.notice(blocked)
-            if (account.label.value == null) openSettings()
-            return
+    /** Dispatches normalized `0..1000` [GestureGeometry] vector strokes over the active screen canvas. */
+    fun dispatchShape(shape: GestureGeometry.Shape) {
+        val svc = PhoneUseAccessibilityService.instance ?: return
+        val wm = svc.getSystemService(WindowManager::class.java)
+        val bounds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            wm.currentWindowMetrics.bounds
+        } else {
+            val dm = svc.resources.displayMetrics
+            android.graphics.Rect(0, 0, dm.widthPixels, dm.heightPixels)
         }
-        talkFirst = talk
-        if (chat.start(if (fresh) null else chat.activeConversation.value, text)) fresh = false
+        val padX = (bounds.width() * 0.15f).toInt()
+        val padY = (bounds.height() * 0.22f).toInt()
+        val pixelStrokes = GestureGeometry.scaleToBounds(
+            GestureGeometry.strokes(shape),
+            left = bounds.left + padX,
+            top = bounds.top + padY,
+            right = bounds.right - padX,
+            bottom = bounds.bottom - padY,
+        )
+        scope.launch {
+            for (stroke in pixelStrokes) {
+                val path = Path().apply {
+                    val first = stroke.points.first()
+                    moveTo(first.first, first.second)
+                    stroke.points.drop(1).forEach { (x, y) -> lineTo(x, y) }
+                }
+                val gesture = GestureDescription.Builder()
+                    .addStroke(GestureDescription.StrokeDescription(path, 0L, stroke.durationMs.coerceIn(60L, 1200L)))
+                    .build()
+                runCatching { svc.dispatchGesture(gesture, null, null) }
+                delay(stroke.durationMs + 40L)
+            }
+        }
     }
 
-    private fun withMicrophone(block: () -> Unit) {
-        val service = PhoneUseAccessibilityService.instance ?: return
-        if (!hasMicrophone(service)) return openSettings()
-        if (SkydiveService.ready.value) return block()
-        scope.launch {
-            service.startActivity(Intent(service, SkydiveLaunchActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            val ready = withTimeoutOrNull(MICROPHONE_WAIT_MS) { SkydiveService.ready.first { it } } != null
-            if (ready) block() else bubble?.notice(tr("Couldn't turn on the microphone. Try again.", "마이크를 켜지 못했어요. 다시 시도해 주세요."))
-        }
+    override fun run(goal: String): SessionResult {
+        if (goal.isNotBlank()) handleCommand(goal)
+        return SessionResult(SessionOutcome.COMPLETED, tr("Sent to Gemini chat.", "Gemini 채팅으로 전달했어요."), 0, emptyList())
+    }
+
+    override fun followUp(text: String) {
+        handleCommand(text)
+    }
+
+    override fun stop() {
+        pendingSendJob?.cancel()
+        pendingSendJob = null
+        voice?.cancel()
+        _listening.value = false
+        voiceLevel = 0f
+        AppGraph.runner.stop()
     }
 
     override fun openChat() {
-        val service = PhoneUseAccessibilityService.instance ?: return
-        val id = chat.activeConversation.value.takeUnless { fresh }
-        if (id != null) MainActivity.open(service, id) else openApp(service)
+        val ctx = app ?: PhoneUseAccessibilityService.instance?.applicationContext ?: return
+        ctx.startActivity(Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
     }
 
     override fun openSettings() {
-        PhoneUseAccessibilityService.instance?.let(::openSettings)
+        val ctx = app ?: PhoneUseAccessibilityService.instance?.applicationContext ?: return
+        openSettings(ctx)
     }
 
     private fun openSettings(context: Context) {
         setupRequested.value = true
-        openApp(context)
-    }
-
-    private fun openApp(context: Context) =
         context.startActivity(Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-
-    /** The fixed script of [OfflineCheck] in place of OpenAI; not kept as a conversation. */
-    fun checkOffline(context: Context) {
-        if (chat.running.value || checking) return
-        open(context)
-        if (bubble == null) return
-        checking = true
-        scope.launch {
-            try {
-                run("check")
-            } finally {
-                checking = false
-            }
-        }
     }
 
-    override suspend fun run(goal: String): SessionResult {
-        val service = PhoneUseAccessibilityService.instance
-        val shown = bubble
-        val blocked = blocker()
-        if (service == null || shown == null || blocked != null) return failed(blocked ?: tr("Skydive was closed.", "Skydive를 닫았어요."))
-        val rtc = factory ?: ScreenWebRtcFactory(service.applicationContext).also { factory = it }
-        val check = if (checking) OfflineCheck(service.applicationContext) else null
-        val signaler = check ?: SkydiveSignaling(SubscriptionAccess(account), EFFORT, replies = SkydiveSignaling.Replies.OVERLAY, recall = SkydiveMemory::block)
-        val hasMicrophone = hasMicrophone(service) && SkydiveService.ready.value
-        val session = AccessibilitySkydiveSession(service, rtc, signaler, shown, OverlayUserGate(shown), backgroundSince, hasMicrophone, talkFirst)
-        talkFirst = false
-        val current = SkydiveAgent(session, warn = { Log.w("Skydive", it) })
-        live = session
-        agent = current
-        activeAt = SystemClock.elapsedRealtime()
-        early.forEach(current::sendFollowUp)
-        early.clear()
-        if (!checking) shown.said(goal)
-        shown.setRunning(true)
-        shown.setVoice(session.voice)
-        _leaveApp.tryEmit(Unit)
-        var result = failed(tr("The session ended unexpectedly.", "세션이 예기치 않게 끝났어요."))
-        try {
-            result = coroutineScope {
-                val watchers = listOf(
-                    // A routine or a chat run needs the same screen: it wins.
-                    launch {
-                        AppGraph.runner.running.first { it }
-                        current.cancel()
-                    },
-                    launch {
-                        PhoneUseAccessibilityService.connected.first { !it }
-                        current.cancel()
-                    },
-                    launch { endWhenIdle(session, current) },
-                )
-                try {
-                    withContext(Dispatchers.Default) {
-                        current.run(goal) { p ->
-                            activeAt = SystemClock.elapsedRealtime()
-                            _progress.value = p
-                            scope.launch { shown.setStatus(session.streamProblem ?: p.statusLine, busy = p.phase != SessionPhase.LISTENING) }
-                        }
-                    }
-                } finally {
-                    watchers.forEach { it.cancel() }
-                }
-            }
-        } catch (e: RuntimeException) {
-            if (e is CancellationException) throw e
-            result = failed(tr("Couldn't start the session: ${e.javaClass.simpleName}", "세션을 시작하지 못했어요: ${e.javaClass.simpleName}"))
-        } finally {
-            withContext(NonCancellable) {
-                withContext(Dispatchers.Default) { check?.close() }
-                agent = null
-                live = null
-                _progress.value = null
-                shown.setRunning(false)
-                shown.setVoice(false)
-                if (result.outcome == SessionOutcome.FAILED || result.outcome == SessionOutcome.UNKNOWN) shown.notice(result.summary)
-            }
-        }
-        return result
-    }
-
-    /** An open session streams the screen and counts toward the plan's limits even when nothing happens. */
-    private suspend fun endWhenIdle(session: AccessibilitySkydiveSession, current: SkydiveAgent) {
-        while (true) {
-            delay(10_000)
-            val limit = if (session.voice) IDLE_TALKING_MS else IDLE_MS
-            if (SystemClock.elapsedRealtime() - activeAt > limit) return current.cancel()
-        }
-    }
-
-    private fun failed(reason: String) = SessionResult(SessionOutcome.FAILED, reason, 0, emptyList())
-
-    /** Ends the session and closes the bubble ("Delete all data"); the sign-in stays. */
-    suspend fun forget() {
-        close()
-        chat.stopAndWait()
-        fresh = true
-    }
-
-    override fun followUp(text: String) {
-        if (text.isBlank()) return
-        activeAt = SystemClock.elapsedRealtime()
-        bubble?.said(text)
-        val current = agent
-        if (current != null) current.sendFollowUp(text.trim()) else early += text.trim()
-        _leaveApp.tryEmit(Unit)
-    }
-
-    /** The bubble's Stop: ends the session, the bubble stays. */
-    override fun stop() {
-        early.clear()
-        chat.markStopped()
-        agent?.cancel()
-    }
-
-    private const val EFFORT = "low"
-    private const val MICROPHONE_WAIT_MS = 4_000L
-    private const val IDLE_MS = 3 * 60_000L
-    private const val IDLE_TALKING_MS = 5 * 60_000L
+    private const val TAG = "LiveOrb"
 }

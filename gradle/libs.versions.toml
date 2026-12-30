@@ -15,9 +15,7 @@ exifinterface = "1.4.2"
 osmdroid = "6.1.20"
 sqliteJdbc = "3.55.0.0"
 playServicesLocation = "21.4.0"
-anthropic = "3.27.0"
 aboutlibraries = "15.3.0"
-webrtc = "150.7871.10"
 
 [libraries]
 browser = { module = "androidx.browser:browser", version = "1.10.0" }
@@ -41,9 +39,6 @@ exifinterface = { module = "androidx.exifinterface:exifinterface", version.ref =
 osmdroid = { module = "org.osmdroid:osmdroid-android", version.ref = "osmdroid" }
 sqlite-jdbc = { module = "org.xerial:sqlite-jdbc", version.ref = "sqliteJdbc" }
 play-services-location = { module = "com.google.android.gms:play-services-location", version.ref = "playServicesLocation" }
-anthropic-java = { module = "com.anthropic:anthropic-java", version.ref = "anthropic" }
-kotlin-reflect = { module = "org.jetbrains.kotlin:kotlin-reflect", version.ref = "kotlin" }
-webrtc = { module = "io.github.webrtc-sdk:android", version.ref = "webrtc" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
